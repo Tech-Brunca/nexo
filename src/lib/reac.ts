@@ -173,6 +173,8 @@ export function repartir(total: number, n: number): number[] {
   return partes;
 }
 
+/** «a, b y c» */
+const lista = (xs: string[]) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} y ${xs[xs.length - 1]}` : xs[0] ?? '');
 const ROMANOS = ['I', 'II', 'III', 'IV', 'V', 'VI'];
 const SINGULAR: Record<string, string> = { Pruebas: 'Prueba', Tareas: 'Tarea', 'Instrumento de evaluación sumativa': 'Instrumento sumativo' };
 
@@ -191,9 +193,10 @@ export async function aplicarRegla(uid: number, nivel: string, asignaturaId: num
       const pct = k?.pct ?? 0;
       const prueba1 = s.clave === 'prueba' && (k?.cantidad ?? 0) >= 2 ? repartir(pct, k!.cantidad!)[0] : null;
       const ya = (await ex('SELECT id FROM {S}.componentes WHERE usuario_id=? AND nivel=? AND COALESCE(asignatura_id,0)=? AND clave=?', [uid, nivel, asignaturaId ?? 0, s.clave]))[0];
-      if (ya) await ex('UPDATE {S}.componentes SET nombre=?, porcentaje=?, tipo=?, orden=?, prueba1=COALESCE(prueba1, ?) WHERE id=?', [nombre, pct, tipo, i + 1, prueba1, ya.id]);
-      else await ex(`INSERT INTO {S}.componentes (usuario_id, nivel, asignatura_id, nombre, porcentaje, tipo, orden, clave, prueba1) VALUES (?,?,?,?,?,?,?,?,?)`,
-        [uid, nivel, asignaturaId, nombre, pct, tipo, i + 1, s.clave, prueba1]);
+      const cantidad = k?.cantidad ?? null;
+      if (ya) await ex('UPDATE {S}.componentes SET nombre=?, porcentaje=?, tipo=?, orden=?, cantidad=?, prueba1=COALESCE(prueba1, ?) WHERE id=?', [nombre, pct, tipo, i + 1, cantidad, prueba1, ya.id]);
+      else await ex(`INSERT INTO {S}.componentes (usuario_id, nivel, asignatura_id, nombre, porcentaje, tipo, orden, clave, prueba1, cantidad) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+        [uid, nivel, asignaturaId, nombre, pct, tipo, i + 1, s.clave, prueba1, cantidad]);
     }
   });
 }
@@ -227,9 +230,25 @@ export async function crearEvaluacionesPlan(uid: number, sec: { id: number; nive
         await exec(`INSERT INTO {S}.evaluaciones (componente_id, seccion_id, periodo_id, nombre, puntos_total, porcentaje, tipo, origen) VALUES (?,?,?,?,?,?,'puntos','plan')`,
           [comp.id, sec.id, p.id, nombres[i], k.clave === 'tc' ? 100 : v, v]);
     }
-    if (alguna) creadas.push(partes.length > 1 ? `${nombres.join(' y ')} (${partes.join(' % y ')} %)` : `${nombres[0]} (${partes[0]} %)`);
+    if (alguna) creadas.push(partes.length > 1 ? `${lista(nombres)} (${lista(partes.map((v) => `${v} %`))})` : `${nombres[0]} (${partes[0]} %)`);
   }
   return creadas;
+}
+
+/**
+ * Crea en las secciones de un nivel y materia las evaluaciones que falten según «cuántas» de cada componente
+ * del docente (tareas, pruebas, proyecto). No toca los componentes que ya tienen evaluaciones en el periodo.
+ */
+export async function crearEvaluacionesDeComponentes(uid: number, nivel: string, asignaturaId: number | null) {
+  const comps = await q<any>(`SELECT clave, nombre, porcentaje, cantidad FROM {S}.componentes WHERE usuario_id=? AND nivel=? AND COALESCE(asignatura_id,0)=?
+    AND clave IN ('tareas','prueba','proyecto') AND cantidad > 0 AND porcentaje > 0`, [uid, nivel, asignaturaId ?? 0]);
+  if (!comps.length) return [];
+  const x: Regla = { codigo: '', ciclo: '', nombre: '', articulo: '', aprobatoria: 70,
+    componentes: comps.map((c) => ({ clave: c.clave, nombre: c.nombre, pct: Number(c.porcentaje), cantidad: Number(c.cantidad) })) };
+  const secs = await q<any>('SELECT id, nivel, asignatura_id FROM {S}.secciones WHERE usuario_id=? AND nivel=? AND COALESCE(asignatura_id,0)=?', [uid, nivel, asignaturaId ?? 0]);
+  const creadas = new Set<string>();
+  for (const s of secs) for (const t of await crearEvaluacionesPlan(uid, s, x, 'indicadores')) creadas.add(t);
+  return [...creadas];
 }
 
 /** Regla del MEP de una materia del docente para su curso lectivo, con la forma de calificar el trabajo cotidiano */
@@ -272,4 +291,24 @@ export const MATERIAS: MateriaBase[] = [
   ...M('vocacional', '44a', ['Matemática', 'Ciencias', 'Español', 'Estudios Sociales', 'Inglés']),
   ...M('vocacional', '44b', ['Educación Física', 'Educación Musical', 'Artes Plásticas']),
   ...M('vocacional', '44c', ['Educación Religiosa']),
+  ...M('vocacional', '44d', ['Técnica 1', 'Técnica 2']),
+  ...M('vocacional', '44f', ['Formación Tecnológica (Informática Educativa)']),
+  // Artículo 43: CINDEA e IPEC (los módulos llevan su propio nombre)
+  ...M('adultos', '43a', ['Módulo del I Nivel'], true),
+  ...M('adultos', '43b', ['Módulo del II Nivel'], true),
+  ...M('adultos', '43c', ['Educación Cívica (II Nivel)', 'Formación Tecnológica (II Nivel)']),
+  ...M('adultos', '43d', ['Módulo del III Nivel'], true),
+  ...M('adultos', '43e', ['Educación Cívica (III Nivel)']),
+  ...M('adultos', '43h', ['Ética Profesional (III Nivel)']),
+  ...M('adultos', '43f', ['Módulo opcional'], true),
+  ...M('adultos', '43i', ['Oferta emergente o curso libre'], true),
+  // Artículos 45 y 46: CONED o EPJA a distancia y virtual (el porcentaje cambia entre III Ciclo y Diversificada)
+  ...['coned-distancia:45', 'coned-virtual:46'].flatMap((cv) => { const [ciclo, art] = cv.split(':'); return [
+    ...M(ciclo, art + 'a', ['Matemática', 'Español', 'Estudios Sociales', 'Ciencias', 'Inglés', 'Francés'].map((n) => `${n} (III Ciclo)`)),
+    ...M(ciclo, art + 'b', ['Educación Cívica (III Ciclo)']),
+    ...M(ciclo, art + 'c', ['Técnico Básico (III Ciclo)'], true),
+    ...M(ciclo, art + 'd', ['Matemática', 'Español', 'Estudios Sociales', 'Biología', 'Inglés', 'Francés'].map((n) => `${n} (Diversificada)`)),
+    ...M(ciclo, art + 'e', ['Educación Cívica (Diversificada)']),
+    ...M(ciclo, art + 'f', ['Técnico Básico (Diversificada)'], true),
+  ]; }),
 ];

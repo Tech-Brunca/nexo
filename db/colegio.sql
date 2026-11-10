@@ -318,3 +318,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS componentes_materia ON __ESQUEMA__.componentes
 -- Evaluaciones creadas solas según el reglamento al crear la sección (pruebas repartidas, proyecto…)
 ALTER TABLE __ESQUEMA__.evaluaciones DROP CONSTRAINT IF EXISTS evaluaciones_origen_check;
 ALTER TABLE __ESQUEMA__.evaluaciones ADD CONSTRAINT evaluaciones_origen_check CHECK (origen IN ('sea', 'auto', 'plan'));
+
+-- v3.12: cuántas evaluaciones pide el reglamento en cada componente (p. ej. 3 tareas, 2 pruebas).
+ALTER TABLE __ESQUEMA__.componentes ADD COLUMN IF NOT EXISTS cantidad int;
+-- Los componentes ya creados toman la cantidad de la regla del MEP de su materia (año más reciente)
+UPDATE __ESQUEMA__.componentes c SET cantidad = (k.v->>'cantidad')::int
+  FROM general.asignaturas a
+  JOIN general.reac_reglas r ON r.codigo = a.regla AND r.anio = (SELECT MAX(anio) FROM general.reac_reglas x WHERE x.codigo = a.regla)
+  CROSS JOIN LATERAL jsonb_array_elements(r.componentes) AS k(v)
+  WHERE c.asignatura_id = a.id AND c.cantidad IS NULL AND k.v->>'clave' = c.clave AND (k.v->>'cantidad') IS NOT NULL AND (k.v->>'pct')::numeric = c.porcentaje;

@@ -3,7 +3,7 @@ import Base from '../layouts/Base.astro';
 import { exec, q, one, transaccion, preparar, esquemaActual } from '../lib/db';
 import { num, str } from '../lib/util';
 import { SEA, asegurarComponentes, ajustarPruebasSea, PRUEBA1_DEFECTO } from '../lib/sea';
-import { reglaDeMateria, aplicarRegla, crearEvaluacionesPlan, resumenRegla } from '../lib/reac';
+import { reglaDeMateria, aplicarRegla, crearEvaluacionesPlan, crearEvaluacionesDeComponentes, resumenRegla } from '../lib/reac';
 let msg = '', error = '', avisos: string[] = [];
 const { user, inst } = Astro.locals;
 const U = user.id;
@@ -28,11 +28,17 @@ if (Astro.request.method === 'POST') {
       if (!(pct >= 0 && pct <= 100)) { error = 'Cada porcentaje debe estar entre 0 y 100.'; break; }
     }
     if (!error) {
+      let cambioCantidad = false;
       for (let i = 0; i < ids.length; i++) {
         const tipo = str(f.getAll('tipo')[i]);
         // El nombre no se toca: es la columna del SEA. Asistencia siempre se calcula sola.
         await exec(`UPDATE {S}.componentes SET porcentaje=?, tipo=CASE WHEN clave='asistencia' THEN 'asistencia' WHEN ? IN ('puntos','indicadores') THEN ? ELSE tipo END
           WHERE id=? AND usuario_id=?`, [Number(str(f.getAll('porcentaje')[i]).replace(',', '.')), tipo, tipo, num(ids[i]), U]);
+        // Cuántas evaluaciones lleva (tareas, pruebas, proyecto); vacío = las que el docente quiera
+        const cuantas = num(f.get(`cantidad_${num(ids[i])}`));
+        const r = await q<any>(`UPDATE {S}.componentes SET cantidad=? WHERE id=? AND usuario_id=? AND clave IN ('tareas','prueba','proyecto') AND cantidad IS DISTINCT FROM ? RETURNING id`,
+          [cuantas > 0 && cuantas <= 12 ? cuantas : null, num(ids[i]), U, cuantas > 0 && cuantas <= 12 ? cuantas : null]);
+        if (r.length) cambioCantidad = true;
       }
       // Valor de la I prueba del II periodo (el SEA trae solo esa nota); la II prueba es el resto
       const idPrueba = num(f.get('prueba_id'));
@@ -50,14 +56,16 @@ if (Astro.request.method === 'POST') {
           avisos = await ajustarPruebasSea(U, nivel, asig || null);
         }
       }
-      msg = error ? 'Porcentajes guardados, excepto el valor de la I prueba.' : 'Porcentajes guardados.';
+      // Solo si cambió «cuántas»: se crean las que falten en los periodos donde ese componente está vacío
+      const nuevas = cambioCantidad ? await crearEvaluacionesDeComponentes(U, nivel, asig || null) : [];
+      msg = (error ? 'Porcentajes guardados, excepto el valor de la I prueba.' : 'Porcentajes guardados.') + (nuevas.length ? ` Se crearon en sus secciones: ${nuevas.join('; ')}.` : '');
     }
   } else if (accion === 'copiar') {
     const [dn, da] = str(f.get('destino')).split('|');
     const dest = combos.find((c) => c.nivel === dn && Number(c.asig) === Number(da));
     if (dest) {
       await asegurarComponentes(U, dest.nivel, Number(dest.asig) || null);
-      await exec(`UPDATE {S}.componentes d SET porcentaje=o.porcentaje, tipo=o.tipo, nombre=o.nombre, prueba1=o.prueba1 FROM {S}.componentes o
+      await exec(`UPDATE {S}.componentes d SET porcentaje=o.porcentaje, tipo=o.tipo, nombre=o.nombre, prueba1=o.prueba1, cantidad=o.cantidad FROM {S}.componentes o
         WHERE o.usuario_id=? AND o.nivel=? AND COALESCE(o.asignatura_id,0)=? AND d.usuario_id=o.usuario_id AND d.nivel=? AND COALESCE(d.asignatura_id,0)=? AND d.clave=o.clave`,
         [U, nivel, asig, dest.nivel, Number(dest.asig)]);
       msg = `Porcentajes copiados a ${etiqueta(dest)}.`;
@@ -71,7 +79,7 @@ if (Astro.request.method === 'POST') {
       const secs = await q<any>('SELECT id, nivel, asignatura_id FROM {S}.secciones WHERE usuario_id=? AND nivel=? AND asignatura_id=?', [U, nivel, asig]);
       let n = 0;
       for (const s of secs) n += (await crearEvaluacionesPlan(U, s, m.regla, m.tc)).length;
-      msg = `Se aplicaron los componentes del MEP: ${resumenRegla(m.regla)}.` + (n ? ' Se crearon las pruebas y proyectos que faltaban en sus secciones.' : ' Las evaluaciones que ya tenía no se cambiaron.');
+      msg = `Se aplicaron los componentes del MEP: ${resumenRegla(m.regla)}.` + (n ? ' Se crearon las pruebas, tareas y proyectos que faltaban en sus secciones.' : ' Las evaluaciones que ya tenía no se cambiaron.');
     }
   } else if (accion === 'unir') {
     // Pasa las evaluaciones de un componente anterior (sin columna SEA) a uno de los fijos y lo elimina
@@ -130,16 +138,19 @@ const TIPOS = { puntos: 'Por puntos', indicadores: 'Por indicadores (1-3)' };
       <form method="post" class="tabla">
         <input type="hidden" name="accion" value="guardar" /><input type="hidden" name="nivel" value={nivel} /><input type="hidden" name="asignatura" value={asig} />
         <table>
-          <tr><th>Componente (columna del SEA)</th><th class="n">Porcentaje</th><th>Se califica</th><th class="n">Evaluaciones</th></tr>
+          <tr><th>Componente (columna del SEA)</th><th class="n">Porcentaje</th><th class="n">Cuántas</th><th>Se califica</th><th class="n">Evaluaciones</th></tr>
           {fijos.map((c) => (<>
             <tr><td><input type="hidden" name="id" value={c.id} /><b>{c.nombre}</b></td>
               <td class="n"><input name="porcentaje" value={Number(c.porcentaje)} inputmode="decimal" style="width:80px;text-align:right" /></td>
+              <td class="n">{['tareas', 'prueba', 'proyecto'].includes(c.clave)
+                ? <input name={`cantidad_${c.id}`} value={c.cantidad ?? ''} placeholder="—" inputmode="numeric" aria-label={`Cuántas: ${c.nombre}`} style="width:60px;text-align:right" />
+                : <span class="muted">—</span>}</td>
               <td>{c.clave === 'asistencia'
                 ? <><input type="hidden" name="tipo" value="asistencia" /><span class="muted">Automático, según la asistencia</span></>
                 : <select name="tipo">{Object.entries(TIPOS).map(([k, v]) => <option value={k} selected={c.tipo === k}>{v}</option>)}</select>}</td>
               <td class="n">{c.evals}</td></tr>
-            {c.clave === 'prueba' && (
-              <tr><td colspan="4" style="background:var(--hielo)">
+            {c.clave === 'prueba' && !(Number(c.cantidad) > 2) && (
+              <tr><td colspan="5" style="background:var(--hielo)">
                 <input type="hidden" name="prueba_id" value={c.id} />
                 <label style="flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap;color:var(--tinta);font-size:14px">
                   En el II periodo, la I prueba vale
@@ -148,9 +159,9 @@ const TIPOS = { puntos: 'Por puntos', indicadores: 'Por indicadores (1-3)' };
                 </label></td></tr>
             )}
           </>))}
-          <tr><th>Total</th><th class="n">{suma}%</th><th colspan="2"></th></tr>
+          <tr><th>Total</th><th class="n">{suma}%</th><th colspan="3"></th></tr>
         </table>
-        <p style="padding:0 10px"><button>Guardar porcentajes</button></p>
+        <p style="padding:0 10px" class="fila"><button>Guardar porcentajes</button><span class="muted">«Cuántas»: las tareas, pruebas o proyectos que pide el reglamento. Nexo las crea en cada periodo y reparte el porcentaje (40 % en 3 tareas = 13, 13 y 14). Vacío = las que usted agregue.</span></p>
       </form>
       {combos.length > 1 && (
         <form method="post" class="fila" style="margin-top:12px"><input type="hidden" name="accion" value="copiar" /><input type="hidden" name="nivel" value={nivel} /><input type="hidden" name="asignatura" value={asig} />
