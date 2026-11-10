@@ -6,6 +6,7 @@ import { num, str } from '../../lib/util';
 import { colegiosDe, resetearColegio, resetearTodo, eliminarCuenta } from '../../lib/admin';
 const { user } = Astro.locals;
 let msg = '', error = '';
+let entrega: { correo: string; clave: string } | null = null;
 if (Astro.request.method === 'POST') {
   const f = await Astro.request.formData();
   const accion = str(f.get('accion'));
@@ -22,7 +23,8 @@ if (Astro.request.method === 'POST') {
         [correo, nombre, str(f.get('cedula')), await hashClave(clave), str(f.get('rol')) === 'admin' ? 'admin' : 'docente']);
       const col = colegio ? await one<any>('SELECT id, nombre, esquema FROM general.colegios WHERE id=? AND esquema IS NOT NULL', [colegio]) : null;
       if (col) { await exec('INSERT INTO general.usuario_colegios VALUES (?,?) ON CONFLICT DO NOTHING', [nuevo.id, col.id]); await prepararColegio(nuevo.id, col.esquema); }
-      msg = `Cuenta creada para ${nombre}${col ? ` en ${col.nombre}` : ''}. Entréguele el correo ${correo} y la contraseña temporal, y pídale cambiarla en «Mi cuenta».`;
+      msg = `Cuenta creada para ${nombre}${col ? ` en ${col.nombre}` : ''}. Entréguele estos datos y pídale cambiar la contraseña en «Mi cuenta».`;
+      entrega = { correo, clave };
     }
   }
   else if (id === user.id && accion !== 'clave') error = 'No puede cambiar el estado ni el rol de su propia cuenta.';
@@ -44,7 +46,8 @@ if (Astro.request.method === 'POST') {
   else if (accion === 'clave') {
     const c = str(f.get('clave'));
     if (!claveValida(c)) error = 'La contraseña temporal debe tener al menos 8 caracteres.';
-    else { await exec('UPDATE general.usuarios SET pass_hash=? WHERE id=?', [await hashClave(c), id]); msg = 'Contraseña temporal asignada. Pida al docente cambiarla en «Mi cuenta».'; }
+    else { await exec('UPDATE general.usuarios SET pass_hash=? WHERE id=?', [await hashClave(c), id]); msg = 'Contraseña temporal asignada. Pida al docente cambiarla en «Mi cuenta».';
+      const u = await one<any>('SELECT correo FROM general.usuarios WHERE id=?', [id]); if (u) entrega = { correo: u.correo, clave: c }; }
   }
 }
 const colegiosTodos = await q<any>('SELECT id, nombre FROM general.colegios WHERE esquema IS NOT NULL ORDER BY nombre');
@@ -61,6 +64,15 @@ const chip = { pendiente: 'aviso', activo: 'ok', bloqueado: 'mal' } as Record<st
   <h1>Usuarios</h1>
   <p class="sub">Apruebe las solicitudes de acceso y administre las cuentas. Para borrar los datos de un docente y que empiece de cero, use «Resetear datos» en su fila.{pendientes > 0 && ` Hay ${pendientes} pendiente(s).`}</p>
   {msg && <div class="msg ok">{msg}</div>}{error && <div class="msg mal">{error}</div>}
+  {entrega && (
+    <div class="tarjeta entrega">
+      <p><b>Datos para el docente</b> <span class="muted">(solo se muestran ahora)</span></p>
+      <pre data-texto>{`Nexo: ${Astro.url.origin}
+Correo: ${entrega.correo}
+Contraseña temporal: ${entrega.clave}`}</pre>
+      <button type="button" class="mini" data-copiar-entrega>Copiar datos</button>
+    </div>
+  )}
   <details class="tarjeta nuevo-u" open={!!error && Astro.request.method === 'POST'}>
     <summary><span class="btn">+ Crear usuario</span> <span class="muted">Para un docente que no puede pedir acceso por su cuenta.</span></summary>
     <form method="post" class="nuevo-form" autocomplete="off">
@@ -68,7 +80,9 @@ const chip = { pendiente: 'aviso', activo: 'ok', bloqueado: 'mal' } as Record<st
       <label>Nombre completo<input name="nombre" required maxlength="120" /></label>
       <label>Correo<input type="email" name="correo" required autocomplete="off" /></label>
       <label>Cédula (opcional)<input name="cedula" /></label>
-      <label>Contraseña temporal<input name="clave" required minlength="8" placeholder="mínimo 8 caracteres" autocomplete="new-password" /></label>
+      <label>Contraseña temporal
+        <span class="clave-gen"><input name="clave" required minlength="8" placeholder="mínimo 8 caracteres" autocomplete="new-password" />
+          <button type="button" class="mini sec" data-generar>Generar</button><button type="button" class="mini sec" data-copiar hidden>Copiar</button></span></label>
       <label>Colegio<select name="colegio"><option value="">Sin colegio (lo elige al entrar)</option>{colegiosTodos.map((c) => <option value={c.id}>{c.nombre}</option>)}</select></label>
       <label>Rol<select name="rol"><option value="docente">Docente</option><option value="admin">Administrador</option></select></label>
       <p class="fila"><button>Crear cuenta</button><span class="muted">Queda activa de una vez. Entréguele el correo y la contraseña temporal; la cambia en «Mi cuenta».</span></p>
@@ -122,7 +136,9 @@ const chip = { pendiente: 'aviso', activo: 'ok', bloqueado: 'mal' } as Record<st
           {u.estado !== 'pendiente' && (
             <details style="display:inline-block"><summary class="btn-sum">Clave</summary>
               <form method="post" class="fila" style="margin-top:6px"><input type="hidden" name="accion" value="clave" /><input type="hidden" name="id" value={u.id} />
-                <input name="clave" placeholder="temporal (8+)" minlength="8" style="width:130px" /><button class="mini sec">Asignar</button></form>
+                <span class="clave-gen"><input name="clave" placeholder="temporal (8+)" minlength="8" style="width:130px" />
+                  <button type="button" class="mini sec" data-generar>Generar</button><button type="button" class="mini sec" data-copiar hidden>Copiar</button></span>
+                <button class="mini">Asignar</button></form>
             </details>
           )}
         </td>
@@ -130,6 +146,11 @@ const chip = { pendiente: 'aviso', activo: 'ok', bloqueado: 'mal' } as Record<st
     ))}
   </table></div>
   <style>
+    .clave-gen { display: flex; gap: 6px; align-items: center; }
+    .clave-gen input { flex: 1; min-width: 0; font-family: ui-monospace, monospace; }
+    .entrega { margin: 0 0 14px; padding: 12px 16px; border: 2px solid var(--teal); max-width: 520px; }
+    .entrega p { margin: 0 0 6px; }
+    .entrega pre { margin: 0 0 8px; padding: 8px 10px; background: var(--hielo); border-radius: 8px; font-size: 14px; white-space: pre-wrap; }
     .nuevo-u { margin-bottom: 14px; padding: 12px 16px; }
     .nuevo-u > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
     .nuevo-u > summary::-webkit-details-marker { display: none; }
@@ -151,4 +172,20 @@ const chip = { pendiente: 'aviso', activo: 'ok', bloqueado: 'mal' } as Record<st
     .r-ayuda { flex-basis: 100%; font-size: 12.5px; }
   </style>
   <p class="muted">Los administradores ven esta lista y los colegios, pero no las notas ni los estudiantes de otros docentes.</p>
+  <script is:inline>
+    (() => {
+      // Contraseña fácil de dictar: sin letras ni números que se confunden (0/O, 1/l/I)
+      const L = 'abcdefghjkmnpqrstuvwxyz', N = '23456789';
+      const az = (t) => t[crypto.getRandomValues(new Uint32Array(1))[0] % t.length];
+      const generar = () => { let s = ''; for (let i = 0; i < 4; i++) s += az(L); s += '-'; for (let i = 0; i < 4; i++) s += az(N); return az('ABCDEFGHJKMNPQRSTUVWXYZ') + s; };
+      const copiar = async (t, b) => { try { await navigator.clipboard.writeText(t); const o = b.textContent; b.textContent = 'Copiado'; setTimeout(() => (b.textContent = o), 1500); } catch {} };
+      document.querySelectorAll('.clave-gen').forEach((c) => {
+        const i = c.querySelector('input'), g = c.querySelector('[data-generar]'), k = c.querySelector('[data-copiar]');
+        g.addEventListener('click', () => { i.value = generar(); i.type = 'text'; k.hidden = false; i.focus(); i.select(); });
+        k.addEventListener('click', () => copiar(i.value, k));
+        i.addEventListener('input', () => { k.hidden = !i.value; });
+      });
+      document.querySelectorAll('[data-copiar-entrega]').forEach((b) => b.addEventListener('click', () => copiar(b.parentElement.querySelector('[data-texto]').textContent, b)));
+    })();
+  </script>
 </Base>
